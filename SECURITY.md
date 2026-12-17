@@ -41,6 +41,15 @@ process above.
 If the contract instance TTL lapses, recover it before any other call. See
 [recovering from a lapsed instance TTL](docs/for-maintainers.md#recovering-from-a-lapsed-instance-ttl).
 
+## Failure modes
+
+What the vault does when the oracle stops posting, the admin key is lost, the
+token pauses transfers or blacklists an address, an instance or persistent TTL
+lapses, or RPC is unavailable is summarised in the
+[what happens when table](docs/for-maintainers.md#what-happens-when), with the
+user-visible effect and the recovery action for each — including the cases
+where no recovery exists in this release.
+
 ## Audit status
 
 SplitStreamVault has **not** undergone an independent third-party security
