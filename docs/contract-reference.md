@@ -6,7 +6,7 @@ renumbered.
 
 ## Public functions
 
-23 public functions: 14 state-changing, 9 read-only views. Events are emitted
+25 public functions: 14 state-changing, 11 read-only views. Events are emitted
 through `Events::publish` with a topic tuple and a data payload; the payload is
 `()` unless noted.
 
@@ -35,6 +35,7 @@ through `Events::publish` with a topic tuple and a data payload; the payload is
 | `get_fixed_shares` | none | — → `Vec<(Address, u32)>` | The configured split list; empty when never configured. | — |
 | `get_total_credited` | none | — → `i128` | Sum of every contributor's outstanding pull-payment balance. | — |
 | `get_vesting_reserved` | none | — → `i128` | Outstanding vesting liability, `sum(total - claimed)`. | — |
+| `get_liabilities` | none | — → `Liabilities` | Single-snapshot liability read: `credited_total`, `vesting_reserved` and `total` (their saturating sum). No writes and no TTL bump. | — |
 | `get_available_funds` | none | — → `i128` | Token balance minus both liabilities, floored at zero. The cap on `execute_sweep`. | — |
 
 ## Event schema for indexers
@@ -87,6 +88,11 @@ Notes:
 - `get_total_credited` and `get_vesting_reserved` are the liability ledger the
   sweep cap is derived from. They live in instance storage and are maintained
   transactionally with the balance writes they track.
+- `get_liabilities` reads both liability figures in one invocation and returns
+  `Liabilities { credited_total, vesting_reserved, total }`, so a solvency
+  check cannot observe one value before and one after a transaction. `total`
+  is the saturating sum of the two individual views. It is a read-only view: no
+  storage writes and no TTL bump.
 
 ### Event topic constants
 

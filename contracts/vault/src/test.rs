@@ -787,6 +787,136 @@ mod solvency {
         );
         assert_eq!(t.client().get_total_credited(), 100);
     }
+
+    /// Every checkpoint compares the combined view with the individual views
+    /// and asserts `total` is the saturating sum.
+    fn assert_liabilities_match_views(t: &TestEnv) {
+        let client = t.client();
+        let liabilities = client.get_liabilities();
+        assert_eq!(
+            liabilities.credited_total,
+            client.get_total_credited(),
+            "credited_total drifts from get_total_credited"
+        );
+        assert_eq!(
+            liabilities.vesting_reserved,
+            client.get_vesting_reserved(),
+            "vesting_reserved drifts from get_vesting_reserved"
+        );
+        assert_eq!(
+            liabilities.total,
+            liabilities
+                .credited_total
+                .saturating_add(liabilities.vesting_reserved),
+            "total is not the saturating sum"
+        );
+    }
+
+    #[test]
+    fn liabilities_view_matches_individual_views_across_state_changes() {
+        let t = setup();
+        let client = t.client();
+
+        // Fresh vault: both liabilities and the total are zero.
+        let fresh = client.get_liabilities();
+        assert_eq!(fresh.credited_total, 0);
+        assert_eq!(fresh.vesting_reserved, 0);
+        assert_eq!(fresh.total, 0);
+        assert_liabilities_match_views(&t);
+
+        fund_vault(&t, 10_000);
+
+        // 1. Distribution changes credited_total only: 1_000 / 0 / 1_000.
+        let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
+        client.configure_fixed_shares(&shares);
+        client.distribute_fixed(&1_000);
+        let after_distribution = client.get_liabilities();
+        assert_eq!(after_distribution.credited_total, 1_000);
+        assert_eq!(after_distribution.vesting_reserved, 0);
+        assert_eq!(after_distribution.total, 1_000);
+        assert_liabilities_match_views(&t);
+
+        // 2. Creating a schedule changes vesting_reserved: 1_000 / 4_000 / 5_000.
+        t.env.ledger().set_sequence_number(100);
+        client.create_vesting(&t.admin, &4_000, &100);
+        let after_vesting = client.get_liabilities();
+        assert_eq!(after_vesting.credited_total, 1_000);
+        assert_eq!(after_vesting.vesting_reserved, 4_000);
+        assert_eq!(after_vesting.total, 5_000);
+        assert_liabilities_match_views(&t);
+
+        // 3. A Merkle claim changes credited_total: 1_400 / 4_000 / 5_400.
+        let (root, claims) =
+            build_manifest(&t.env, &[(t.admin.clone(), 400), (t.oracle.clone(), 600)]);
+        client.post_cycle_root(&1, &root, &1_000);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+        client.credit_claim(&t.admin, &1, &400, proof_for(&claims, &t.admin));
+        let after_claim = client.get_liabilities();
+        assert_eq!(after_claim.credited_total, 1_400);
+        assert_eq!(after_claim.vesting_reserved, 4_000);
+        assert_eq!(after_claim.total, 5_400);
+        assert_liabilities_match_views(&t);
+
+        // 4. A vesting claim changes vesting_reserved: 1_400 / 2_000 / 3_400.
+        t.env.ledger().set_sequence_number(150);
+        assert_eq!(client.claim_vested(&t.admin), 2_000);
+        let after_vest_claim = client.get_liabilities();
+        assert_eq!(after_vest_claim.credited_total, 1_400);
+        assert_eq!(after_vest_claim.vesting_reserved, 2_000);
+        assert_eq!(after_vest_claim.total, 3_400);
+        assert_liabilities_match_views(&t);
+
+        // 5. A withdrawal changes credited_total: 0 / 2_000 / 2_000.
+        client.withdraw(&t.admin);
+        let after_withdraw = client.get_liabilities();
+        assert_eq!(after_withdraw.credited_total, 0);
+        assert_eq!(after_withdraw.vesting_reserved, 2_000);
+        assert_eq!(after_withdraw.total, 2_000);
+        assert_liabilities_match_views(&t);
+
+        // 6. Sweeps respect the same total and leave the snapshot unchanged.
+        // Vault holds 10_000 - 2_000 (vested) - 1_400 (withdrawn) = 6_600;
+        // liabilities total 2_000, so 4_600 is free and 4_601 is rejected.
+        assert_eq!(client.get_available_funds(), 4_600);
+        let sweep_ready_at = CHALLENGE_WINDOW_SECS + SWEEP_TIMELOCK_SECS;
+        client.request_sweep(&t.oracle, &4_601);
+        t.env.ledger().set_timestamp(sweep_ready_at);
+        assert_eq!(
+            client.try_execute_sweep(),
+            Err(Ok(SplitStreamError::InsufficientFreeFunds))
+        );
+        assert_liabilities_match_views(&t);
+
+        client.request_sweep(&t.oracle, &4_600);
+        t.env.ledger().set_timestamp(2 * sweep_ready_at);
+        client.execute_sweep();
+        let after_sweep = client.get_liabilities();
+        assert_eq!(after_sweep.credited_total, 0);
+        assert_eq!(after_sweep.vesting_reserved, 2_000);
+        assert_eq!(after_sweep.total, 2_000);
+        assert_eq!(client.get_available_funds(), 0);
+        assert_liabilities_match_views(&t);
+    }
+
+    #[test]
+    fn get_liabilities_is_read_only_and_does_not_bump_ttl() {
+        let t = setup();
+        let client = t.client();
+        let ttl = || {
+            t.env
+                .as_contract(&t.contract_id, || t.env.storage().instance().get_ttl())
+        };
+
+        // Advance the ledger so the instance TTL is strictly below its target.
+        let before = ttl();
+        t.env.ledger().set_sequence_number(10_000);
+        let lowered = ttl();
+        assert!(lowered < before);
+
+        let liabilities = client.get_liabilities();
+        assert_eq!(liabilities.total, 0);
+        assert_eq!(ttl(), lowered);
+    }
 }
 mod auth {
     use super::*;

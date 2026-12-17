@@ -46,7 +46,7 @@ use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, MuxedAddr
 
 pub use crate::errors::SplitStreamError;
 use crate::types::*;
-pub use crate::types::{ClaimContext, CycleInfo, SweepRequestData, VestingData};
+pub use crate::types::{ClaimContext, CycleInfo, Liabilities, SweepRequestData, VestingData};
 
 /// The SplitStream payout vault.
 #[contract]
@@ -332,6 +332,19 @@ impl SplitStreamVault {
     /// Amount still owed under vesting schedules (`sum(total - claimed)`).
     pub fn get_vesting_reserved(env: Env) -> i128 {
         storage::get_vesting_reserved(&env)
+    }
+
+    /// Combined liability snapshot: `credited_total`, `vesting_reserved` and
+    /// their saturating sum `total`. Read-only: one invocation returns a
+    /// consistent position with no storage writes and no TTL bump.
+    pub fn get_liabilities(env: Env) -> Liabilities {
+        let credited_total = storage::get_credited_total(&env);
+        let vesting_reserved = storage::get_vesting_reserved(&env);
+        Liabilities {
+            credited_total,
+            vesting_reserved,
+            total: credited_total.saturating_add(vesting_reserved),
+        }
     }
 
     /// Token balance the vault actually controls: credited balances plus

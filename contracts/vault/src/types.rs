@@ -73,6 +73,23 @@ pub const EVENT_SWEEP_REQUESTED: &str = "sweep_requested";
 pub const EVENT_SWEEP_EXECUTED: &str = "sweep_executed";
 pub const EVENT_SWEEP_CANCELLED: &str = "sweep_cancelled";
 
+/// Combined liability snapshot returned by `get_liabilities`.
+///
+/// Both figures live in instance storage and are read in one invocation, so a
+/// solvency monitor cannot observe one before and one after a transaction.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Liabilities {
+    /// Sum of every contributor's outstanding pull-payment balance
+    /// (`CreditedTotal`).
+    pub credited_total: i128,
+    /// Outstanding vesting liability, `sum(total - claimed)`
+    /// (`VestingReserved`).
+    pub vesting_reserved: i128,
+    /// Saturating sum of `credited_total` and `vesting_reserved`.
+    pub total: i128,
+}
+
 /// Batch read snapshot for SDK claim checks (single invocation, no TTL bump).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
