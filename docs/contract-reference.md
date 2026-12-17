@@ -97,7 +97,8 @@ Notes:
   changes no state, and is safe to simulate from any address.
 - Neither admin nor oracle can be changed after `initialize`: there is no
   rotation function in this release (tracked in #103 and #105), and no view
-  returns the stored admin, oracle or token (tracked in #119).
+  returns the stored admin, oracle or token (admin and oracle views tracked in
+  #119).
 - `SplitStreamError::Unauthorized` (3) is never returned: `require_auth`
   aborts the invocation on a missing signature rather than returning an error
   variant.

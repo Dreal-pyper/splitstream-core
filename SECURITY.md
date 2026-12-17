@@ -119,7 +119,7 @@ boundaries:
 | 8 | Sweep never strands a claim | `sweep.rs::execute_sweep` | `solvency::credited_balances_are_reserved_against_sweeps`, `vesting_liability_is_reserved_against_sweeps` | Tested |
 | 9 | No over-payment per cycle | `claims.rs::credit_claim` | `solvency::claims_are_capped_at_the_posted_cycle_total` | Tested |
 | 10 | Integer basis-point math, no unbounded loops | `fixed_split.rs::internal_distribute_fixed` | `fixed_vesting_sweep::distribute_fixed_credits_basis_point_shares` | Tested |
-| 11 | No bricked instance by lapsed TTL | `storage.rs::bump_instance` | Gap: tracked in #159/#160 (TTL exercise) | Gap |
+| 11 | No bricked instance by lapsed TTL | `storage.rs::bump_instance` | Gap: tracked in #86 (long-idle TTL test) | Gap |
 
 ## Known considerations
 
