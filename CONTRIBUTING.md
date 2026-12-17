@@ -47,7 +47,10 @@ sha256(contributor.to_xdr(env) ++ amount.to_xdr(env))
 
 Proofs use the sorted-pair convention (each pair is hashed in ascending byte
 order), so left/right order never matters. Any change here breaks on-chain
-verification — treat it as a breaking protocol change.
+verification — treat it as a breaking protocol change. See
+[docs/protocol-mechanics.md](docs/protocol-mechanics.md#building-a-proof-from-a-payout-manifest)
+for a worked four-leaf example showing every hash and the final root, the XDR
+encoding details, and a reference snippet that reproduces the contract's bytes.
 
 ## Workflow action pinning
 

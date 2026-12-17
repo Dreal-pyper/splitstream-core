@@ -35,7 +35,9 @@ leaf = sha256(contributor.to_xdr(env) ++ amount.to_xdr(env))
 
 Siblings are hashed in sorted-pair order, so proof order never matters. Both
 conventions are computed in `merkle.rs` and must match splitstream-actions
-byte-for-byte.
+byte-for-byte. See
+[building a proof from a payout manifest](#building-a-proof-from-a-payout-manifest)
+for the full byte-level derivation from a manifest to a proof.
 
 A manifest for cycle `1` with two contributors:
 
@@ -65,6 +67,191 @@ contract does, however, track the cumulative amount claimed per cycle and reject
 any claim that would push it above the posted `total_amount`
 (`CycleTotalExceeded`, 19), so a root whose leaves sum higher than the total it
 was posted with cannot over-pay.
+
+## Building a proof from a payout manifest
+
+This is the full path from a manifest to a proof, matching
+`contracts/vault/src/merkle.rs` byte-for-byte:
+
+1. **Leaf preimage:** for every `(contributor, amount)` entry in the manifest,
+   concatenate `contributor.to_xdr(env)` and `amount.to_xdr(env)`.
+2. **Leaf hash:** `leaf = sha256(preimage)`.
+3. **Sort leaves** by their 32-byte hash in ascending byte order.
+4. **Build the tree:** pair adjacent sorted leaves; hash each pair with the
+   sorted-pair rule `sha256(min(a, b) ++ max(a, b))`; repeat on the resulting
+   level until one node remains — that is the root.
+5. **Emit the proof:** the proof is the list of sibling hashes from the leaf's
+   level up to the root, bottom-up. Verification starts at the leaf and folds
+   each sibling with `hash_pair` in order; the final fold must equal the root.
+
+The worked example below uses 4 leaves (a power-of-two count, like the tree
+helper in `contracts/vault/src/test.rs`), so every level pairs cleanly.
+
+### Worked example: four leaves
+
+Manifest for cycle `1` (amounts in stroops, total `1 000`):
+
+| Contributor | Address (StrKey) | Amount |
+|---|---|---|
+| Alice | `GAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M` | 400 |
+| Bob | `GARCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCFRVX` | 300 |
+| Carol | `GAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTHCM6` | 200 |
+| Dave | `GBCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIZCA` | 100 |
+
+These are illustrative account addresses (the public key bytes are `0x11`,
+`0x22`, `0x33`, `0x44` repeated 32 times); never send real funds to them.
+
+**Step 1 — XDR encodings.** Each account `Address` encodes to 44 bytes and each
+`i128` to 20 bytes:
+
+| Contributor | `address.to_xdr(env)` | `amount.to_xdr(env)` |
+|---|---|---|
+| Alice | `00000012 00000000 00000000 1111…1111` | `0000000a 0000000000000000 0000000000000190` (400) |
+| Bob | `00000012 00000000 00000000 2222…2222` | `0000000a 0000000000000000 000000000000012c` (300) |
+| Carol | `00000012 00000000 00000000 3333…3333` | `0000000a 0000000000000000 00000000000000c8` (200) |
+| Dave | `00000012 00000000 00000000 4444…4444` | `0000000a 0000000000000000 0000000000000064` (100) |
+
+The first four bytes `00000012` are `ScVal::ADDRESS` (18), followed by
+`ScAddress::ACCOUNT` (`00000000`) and `PublicKey::ED25519` (`00000000`) plus
+the raw 32-byte public key. `amount.to_xdr` is `ScVal::I128` (10) followed by
+the 16-byte `Int128Parts` (`hi` as signed big-endian, `lo` as unsigned
+big-endian), so small amounts have a zero `hi` half.
+
+**Step 2 — leaf hashes.** `sha256(address.to_xdr(env) ++ amount.to_xdr(env))`:
+
+| Contributor | Amount | Leaf hash |
+|---|---|---|
+| Alice | 400 | `a96bb274879ae5352098059309f5eb340f22124246338958b6933e2f07161d72` |
+| Bob | 300 | `ff6ce8a9b9b6da0ff2892b635f784ad0d8e5afb6ff7660c67864285c37c28d14` |
+| Carol | 200 | `7fe7615f2591700ab4b9f0e1c19b77c0f2c6e485856b80e42a43cdd9a0f87679` |
+| Dave | 100 | `8b2bb2708d8241b030ccf89b178137dd40c24b96ca64903cea9ad41c8f9490fb` |
+
+**Step 3 — sort leaves.** Ascending by hash:
+
+1. Carol — `7fe7615f2591700ab4b9f0e1c19b77c0f2c6e485856b80e42a43cdd9a0f87679`
+2. Dave — `8b2bb2708d8241b030ccf89b178137dd40c24b96ca64903cea9ad41c8f9490fb`
+3. Alice — `a96bb274879ae5352098059309f5eb340f22124246338958b6933e2f07161d72`
+4. Bob — `ff6ce8a9b9b6da0ff2892b635f784ad0d8e5afb6ff7660c67864285c37c28d14`
+
+**Step 4 — build the tree.**
+
+- `n1 = hash_pair(Carol, Dave) = sha256(7fe7…7679 ++ 8b2b…90fb) = 2ef864e5e0a585fcc75991e0ccf1eab8794ecd51fddebf2108b4b2d60521a412`
+- `n2 = hash_pair(Alice, Bob) = sha256(a96b…1d72 ++ ff6c…8d14) = cf2eb486628647d926383cfe7aabf72b0822a6029ff2c8044c271b3ad25c2a0b`
+- `root = hash_pair(n1, n2) = sha256(2ef8…a412 ++ cf2e…2a0b) = d96aad4e66388eac0bcf3c5f911ead4aafb817503be17dafc03e9a5b3acb0058`
+
+**Step 5 — proofs.** Each proof is the sibling list from the leaf upward:
+
+| Contributor | Proof (bottom-up) | Fold |
+|---|---|---|
+| Carol | `[leaf(Dave), n2]` | `hash_pair(hash_pair(Carol, Dave), n2) = root` |
+| Dave | `[leaf(Carol), n2]` | `hash_pair(hash_pair(Dave, Carol), n2) = root` |
+| Alice | `[leaf(Bob), n1]` | `hash_pair(hash_pair(Alice, Bob), n1) = root` |
+| Bob | `[leaf(Alice), n1]` | `hash_pair(hash_pair(Bob, Alice), n1) = root` |
+
+The post goes on-chain as `post_cycle_root(1, root, 1_000)`. After the
+challenge window, Carol calls `credit_claim(Carol, 1, 200, [leaf(Dave), n2])`.
+
+### Why manifest order does not matter (sorted pairs)
+
+Leaves are sorted by hash before pairing, and each pair is hashed in ascending
+byte order. Reordering the manifest rows changes nothing: putting Alice and Bob
+before Carol and Dave still sorts to `[Carol, Dave, Alice, Bob]` and yields the
+same `n1`, `n2` and root `d96aad…0058`. At the pair level,
+`hash_pair(Carol, Dave)` and `hash_pair(Dave, Carol)` are the same call —
+the verifier swaps the operands if `a > b` — so a proof does not need to know
+whether its leaf sits on the left or right of a sibling. What *does* matter is
+the level order of the proof list (bottom-up) and the leaf preimage bytes.
+
+### Why naive SHA-256 of strings fails
+
+The contract hashes XDR bytes, not text:
+
+```
+sha256(contributor.to_xdr(env) ++ amount.to_xdr(env))
+```
+
+A naive implementation such as `sha256("GAIRCE...F6M:400")`,
+`sha256("GAIRCE...F6M" + "400")`, or hashing the decoded 32-byte public key
+followed by `str(400)` produces completely different bytes, so every proof
+built that way fails on-chain with `InvalidProof` (7). Three encoding details
+are easy to miss:
+
+- The contributor is a full `ScVal::Address` (StrKey is *not* hashed; its
+  decoded address is wrapped in the XDR `ScAddress` union). Contract addresses
+  use `ScAddress::Contract` (`00000001` + 32-byte hash), not the account form
+  shown above.
+- The amount is a 20-byte `ScVal::I128`, big-endian with a 16-byte hi/lo
+  split, not a decimal string and not a little-endian integer.
+- Pair hashing concatenates two 32-byte hashes in ascending byte order before
+  SHA-256; it is not `sha256(a ++ b)` with arbitrary sides.
+
+### Reference snippet (Python)
+
+Standard library only; reproduces the contract's `leaf_hash`, `hash_pair` and
+the root above byte-for-byte:
+
+```python
+import base64
+import hashlib
+import struct
+
+def crc16_xmodem(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+def address_to_xdr(strkey: str) -> bytes:
+    raw = base64.b32decode(strkey + "=" * (-len(strkey) % 8))
+    payload, checksum = raw[:-2], raw[-2:]
+    assert checksum == struct.pack("<H", crc16_xmodem(payload)), "bad strkey checksum"
+    assert payload[0] == 6 << 3, "expected an account (G...) address"
+    pubkey = payload[1:]
+    assert len(pubkey) == 32
+    # ScVal::Address(ScAddress::Account(AccountId(PublicKey::Ed25519(pubkey))))
+    return struct.pack(">I", 18) + struct.pack(">I", 0) + struct.pack(">I", 0) + pubkey
+
+def i128_to_xdr(amount: int) -> bytes:
+    # ScVal::I128(Int128Parts { hi: i64, lo: u64 })
+    return (
+        struct.pack(">I", 10)
+        + struct.pack(">q", amount >> 64)
+        + struct.pack(">Q", amount & ((1 << 64) - 1))
+    )
+
+def leaf_hash(strkey: str, amount: int) -> bytes:
+    return hashlib.sha256(address_to_xdr(strkey) + i128_to_xdr(amount)).digest()
+
+def hash_pair(a: bytes, b: bytes) -> bytes:
+    first, second = (a, b) if a <= b else (b, a)
+    return hashlib.sha256(first + second).digest()
+
+manifest = [
+    ("GAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M", 400),  # Alice
+    ("GARCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCFRVX", 300),  # Bob
+    ("GAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTHCM6", 200),  # Carol
+    ("GBCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIZCA", 100),  # Dave
+]
+leaves = sorted(leaf_hash(addr, amount) for addr, amount in manifest)
+level1 = [hash_pair(leaves[0], leaves[1]), hash_pair(leaves[2], leaves[3])]
+root = hash_pair(level1[0], level1[1])
+assert root.hex() == "d96aad4e66388eac0bcf3c5f911ead4aafb817503be17dafc03e9a5b3acb0058"
+
+# Carol is leaves[0]; proof = [leaf(Dave) = leaves[1], n2 = level1[1]].
+cur = leaves[0]
+for sibling in [leaves[1], level1[1]]:
+    cur = hash_pair(cur, sibling)
+assert cur == root
+```
+
+The contract-side equivalent is `merkle::leaf_hash`, `merkle::hash_pair` and
+`merkle::verify_proof` in `contracts/vault/src/merkle.rs`. The Rust contract
+test suite exercises the same convention through `verify_proof`; a committed
+cross-repo golden fixture with these exact bytes is tracked in issue #35 (not
+yet in the repository), and the contract-side `leaf_hash`/`hash_pair` were
+used to check every value in the tables above.
 
 ## Worked example: fixed splits and dust
 
