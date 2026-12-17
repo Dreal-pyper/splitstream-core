@@ -788,6 +788,124 @@ mod solvency {
         assert_eq!(t.client().get_total_credited(), 100);
     }
 }
+mod liabilities {
+    use super::*;
+    use crate::storage;
+    use crate::Liabilities;
+
+    #[test]
+    fn get_liabilities_starts_at_zero() {
+        let t = setup();
+        assert_eq!(
+            t.client().get_liabilities(),
+            Liabilities {
+                credited_total: 0,
+                vesting_reserved: 0,
+                total: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn get_liabilities_tracks_claims_withdrawals_vesting_and_sweeps() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+        let client = t.client();
+
+        // Credited side: a fixed distribution and a Merkle claim.
+        let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
+        client.configure_fixed_shares(&shares);
+        client.distribute_fixed(&1_000);
+
+        let (root, claims) = build_manifest(&t.env, &[(t.oracle.clone(), 500)]);
+        client.post_cycle_root(&1, &root, &500);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+        client.credit_claim(&t.oracle, &1, &500, proof_for(&claims, &t.oracle));
+
+        // Reserved side: a vesting schedule created at ledger 100.
+        t.env.ledger().set_sequence_number(100);
+        client.create_vesting(&t.admin, &4_000, &100);
+
+        let snapshot = client.get_liabilities();
+        assert_eq!(snapshot.credited_total, 1_500);
+        assert_eq!(snapshot.vesting_reserved, 4_000);
+        assert_eq!(snapshot.total, 5_500);
+        assert_eq!(snapshot.credited_total, client.get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, client.get_vesting_reserved());
+
+        // Withdrawal drops the credited liability by the paid balance.
+        client.withdraw(&t.admin);
+        let snapshot = client.get_liabilities();
+        assert_eq!(snapshot.credited_total, 500);
+        assert_eq!(snapshot.vesting_reserved, 4_000);
+        assert_eq!(snapshot.total, 4_500);
+        assert_eq!(snapshot.credited_total, client.get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, client.get_vesting_reserved());
+
+        // Half the schedule vests and leaves the reserved liability.
+        t.env.ledger().set_sequence_number(150);
+        assert_eq!(client.claim_vested(&t.admin), 2_000);
+        let snapshot = client.get_liabilities();
+        assert_eq!(snapshot.credited_total, 500);
+        assert_eq!(snapshot.vesting_reserved, 2_000);
+        assert_eq!(snapshot.total, 2_500);
+        assert_eq!(snapshot.credited_total, client.get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, client.get_vesting_reserved());
+
+        // A sweep moves only free funds: both liabilities stay untouched.
+        assert_eq!(client.get_available_funds(), 4_500);
+        client.request_sweep(&t.oracle, &4_500);
+        t.env
+            .ledger()
+            .set_timestamp(CHALLENGE_WINDOW_SECS + SWEEP_TIMELOCK_SECS);
+        client.execute_sweep();
+        assert_eq!(client.get_available_funds(), 0);
+        let snapshot = client.get_liabilities();
+        assert_eq!(snapshot.credited_total, 500);
+        assert_eq!(snapshot.vesting_reserved, 2_000);
+        assert_eq!(snapshot.total, 2_500);
+        assert_eq!(snapshot.credited_total, client.get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, client.get_vesting_reserved());
+
+        // Final withdrawal clears the credited side.
+        client.withdraw(&t.oracle);
+        let snapshot = client.get_liabilities();
+        assert_eq!(snapshot.credited_total, 0);
+        assert_eq!(snapshot.vesting_reserved, 2_000);
+        assert_eq!(snapshot.total, 2_000);
+        assert_eq!(snapshot.credited_total, client.get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, client.get_vesting_reserved());
+    }
+
+    #[test]
+    fn get_liabilities_total_saturates_at_i128_max() {
+        let t = setup();
+        let near_max = i128::MAX - 5;
+        t.env.as_contract(&t.contract_id, || {
+            storage::set_credited_total(&t.env, near_max);
+            storage::set_vesting_reserved(&t.env, 10);
+        });
+
+        let snapshot = t.client().get_liabilities();
+        assert_eq!(snapshot.credited_total, near_max);
+        assert_eq!(snapshot.vesting_reserved, 10);
+        assert_eq!(snapshot.total, i128::MAX);
+        assert_eq!(snapshot.credited_total, t.client().get_total_credited());
+        assert_eq!(snapshot.vesting_reserved, t.client().get_vesting_reserved());
+    }
+
+    #[test]
+    fn get_liabilities_is_read_only_and_does_not_bump_ttl() {
+        let t = setup();
+        let ttl = || {
+            t.env
+                .as_contract(&t.contract_id, || t.env.storage().instance().get_ttl())
+        };
+        let before = ttl();
+        let _ = t.client().get_liabilities();
+        assert_eq!(ttl(), before);
+    }
+}
 mod auth {
     use super::*;
 
