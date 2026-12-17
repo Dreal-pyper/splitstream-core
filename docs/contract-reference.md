@@ -6,7 +6,7 @@ renumbered.
 
 ## Public functions
 
-23 public functions: 14 state-changing, 9 read-only views. Events are emitted
+25 public functions: 14 state-changing, 11 read-only views. Events are emitted
 through `Events::publish` with a topic tuple and a data payload; the payload is
 `()` unless noted.
 
@@ -36,6 +36,73 @@ through `Events::publish` with a topic tuple and a data payload; the payload is
 | `get_total_credited` | none | — → `i128` | Sum of every contributor's outstanding pull-payment balance. | — |
 | `get_vesting_reserved` | none | — → `i128` | Outstanding vesting liability, `sum(total - claimed)`. | — |
 | `get_available_funds` | none | — → `i128` | Token balance minus both liabilities, floored at zero. The cap on `execute_sweep`. | — |
+| `get_liabilities` | none | — → `Liabilities` | One-call liability snapshot: `credited_total`, `vesting_reserved`, and `total`, the saturating sum of the two. Matches `get_total_credited()` and `get_vesting_reserved()` without straddling two calls. Read-only: no writes and no TTL bump. | — |
+
+## Authorization
+
+The exact address that must sign each call, read from the `require_auth()`
+calls in `contracts/vault/src/`. All 25 public functions are listed: 14
+state-changing entry points, each calling `require_auth()` on one address, and
+11 read-only views that never require auth.
+
+| Function | Required signer | What the signer gates and why |
+|---|---|---|
+| `initialize` | admin (the `admin` argument) | One-time setup of admin, oracle and token. The `admin` argument must sign. `AlreadyInitialized` is checked before `require_auth`, so a second call reports that error rather than an auth trap. |
+| `deposit` | contributor (the `from` argument) | Only the token owner can pull its tokens into the vault: `deposit` calls `token.transfer(from -> vault)` and `from` must authorize the pull. |
+| `post_cycle_root` | oracle | Only the CI relay commits a cycle's payout-manifest root. |
+| `challenge_and_replace_root` | admin | Maintainers, not the relay, control the single in-window correction; the oracle cannot override its own dispute window. |
+| `credit_claim` | contributor (the `contributor` argument) | Only the claimant can credit its own pull-payment balance. |
+| `withdraw` | contributor (the `contributor` argument) | Only the owner of a balance can pull it out, zeroing the balance before the transfer. |
+| `configure_fixed_shares` | admin | Governance sets the basis-point waterfall that must sum to 10 000. |
+| `distribute_fixed` | oracle | Automated cycle trigger for fixed-share credits. See the note below on its admin twin. |
+| `admin_distribute_fixed` | admin | Manual twin of `distribute_fixed`: same internal body, credits, events and errors, admin auth instead of oracle auth. |
+| `create_vesting` | admin | Governance creates or re-creates retention schedules. |
+| `claim_vested` | contributor (the `contributor` argument) | Only the beneficiary can trigger the direct vesting transfer. |
+| `request_sweep` | admin | Starts the 72-hour timelock for a treasury sweep. |
+| `execute_sweep` | admin | Moves free funds after the timelock; the same key that requested it. |
+| `cancel_sweep` | admin | Clears the pending request; the same key as request/execute. |
+| `get_balance` | none | Read-only view. |
+| `get_cycle_info` | none | Read-only view. |
+| `get_cycle_root` | none | Read-only view. |
+| `has_claimed` | none | Read-only view. |
+| `get_claim_context` | none | Read-only view. |
+| `get_vesting` | none | Read-only view. |
+| `get_fixed_shares` | none | Read-only view. |
+| `get_total_credited` | none | Read-only view. |
+| `get_vesting_reserved` | none | Read-only view. |
+| `get_available_funds` | none | Read-only view (calls the token's read-only `balance`). |
+| `get_liabilities` | none | Read-only view. |
+
+Roles:
+
+- **admin** — the maintainer key stored by `initialize` (`DataKey::Admin`). It
+  gates disputes, fixed-share configuration, vesting creation and sweeps.
+- **oracle** — the CI relay key stored by `initialize` (`DataKey::Oracle`). It
+  posts cycle roots and triggers automated fixed distributions.
+- **contributor** — the address passed as the call's `contributor` or `from`
+  argument. It must sign for its own claims, withdrawals, vesting claims and
+  deposits; no other key can authorize on its behalf.
+- **none** — read-only views. They never call `require_auth()`, perform no
+  storage writes, and never bump a TTL.
+
+Notes:
+
+- **`distribute_fixed` is oracle-gated; `admin_distribute_fixed` is the admin
+  twin**, not a second oracle path. The split exists because the SDK removed
+  caller introspection and a failed `require_auth` aborts the invocation, so
+  an "admin OR oracle" check cannot be expressed in one function. Both
+  delegate to `fixed_split::internal_distribute_fixed`, so credits and
+  `fixed_distributed` events are identical (ADR 0003).
+- **Read-only views never require auth.** Calling one needs no signature,
+  changes no state, and is safe to simulate from any address.
+- Neither admin nor oracle can be changed after `initialize`: there is no
+  rotation function in this release (tracked in #103 and #105), and no view
+  returns the stored admin, oracle or token (tracked in #119).
+- `SplitStreamError::Unauthorized` (3) is never returned: `require_auth`
+  aborts the invocation on a missing signature rather than returning an error
+  variant.
+- The table matches the code and the planned per-address authorization matrix
+  test tracked in #49.
 
 ## Event schema for indexers
 
@@ -86,7 +153,9 @@ Notes:
   before `initialize` it returns `0`.
 - `get_total_credited` and `get_vesting_reserved` are the liability ledger the
   sweep cap is derived from. They live in instance storage and are maintained
-  transactionally with the balance writes they track.
+  transactionally with the balance writes they track. `get_liabilities()`
+  returns both values and their saturating sum (`total`) from one invocation,
+  so a solvency check cannot straddle two ledger states.
 
 ### Event topic constants
 

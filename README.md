@@ -154,10 +154,13 @@ line, so an admin sweep can never strand a claim the vault already owes. See
 | `cancel_sweep()` | admin | Clears a pending sweep request (idempotent). |
 | `get_balance(contributor)` / `get_cycle_info(cycle_id)` / `has_claimed(cycle_id, contributor)` / `get_vesting(contributor)` / `get_fixed_shares()` | — | Read-only views. |
 | `get_total_credited()` / `get_vesting_reserved()` | — | Outstanding liabilities: credited balances and unvested schedule remaining. |
+| `get_liabilities()` | — | Both liabilities and their saturating `total` in one read-only call. |
 | `get_available_funds()` | — | Tokens the vault holds above its liabilities — the maximum a sweep can move. |
 
 The [contract reference](https://splitstream-labs.github.io/splitstream-core/core/contract-reference/)
-documents every parameter, event, and error discriminant.
+documents every parameter, event, and error discriminant, including the
+[authorization table](https://splitstream-labs.github.io/splitstream-core/core/contract-reference/#authorization)
+with the required signer for every function.
 
 ## Deployed — Testnet
 

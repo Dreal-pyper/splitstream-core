@@ -157,6 +157,14 @@ The [contract reference storage table](contract-reference.md#storage-layout-tabl
 lists every `DataKey` variant, its instance or persistent storage type, its
 writers and its TTL constant. Treat the keys as frozen ABI.
 
+## Authorization
+
+Every state-changing entry point calls `require_auth()` on a specific address,
+and read-only views never require auth. The
+[authorization table](contract-reference.md#authorization) lists the exact
+required signer for each of the 25 public functions and why each role gates
+the call.
+
 ## Event schema
 
 Indexers should read the [event schema table](contract-reference.md#event-schema-for-indexers).
