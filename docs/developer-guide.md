@@ -151,6 +151,14 @@ state-changing call returns `NotInitialized` (code 1).
   at 5s). Entries are only refreshed when written — see the storage layout in the
   [contract reference](contract-reference.md#storage-layout).
 
+## Authorization
+
+Every entry point's required signer (admin, oracle, contributor, `from`, or
+none) is listed in one place: the [auth requirement table](contract-reference.md#auth-requirement-table).
+Read-only views never require auth; state-changing calls abort the invocation
+if the listed address has not signed. `distribute_fixed` is oracle-gated and
+`admin_distribute_fixed` is its admin twin.
+
 ## Storage layout
 
 The [contract reference storage table](contract-reference.md#storage-layout-table)

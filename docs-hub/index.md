@@ -76,6 +76,7 @@ through `splitstream-sdk-cli`.
 | See a cycle lifecycle with a worked numeric example | [Protocol mechanics](core/protocol-mechanics.md) |
 | Configure the GitHub Action for my org | [For maintainers (actions)](actions/for-maintainers.md) |
 | Claim a payout as a contributor | [For contributors (sdk-cli)](sdk-cli/for-contributors.md) |
+| Integrate an SDK or bot with the vault | [SDK integration](core/sdk-integration.md) |
 | Build, test, and deploy any of the three repos | [Developer guides](core/developer-guide.md) |
 
 ## Source repositories

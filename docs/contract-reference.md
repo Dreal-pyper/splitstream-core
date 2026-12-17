@@ -38,6 +38,59 @@ through `Events::publish` with a topic tuple and a data payload; the payload is
 | `get_liabilities` | none | — → `Liabilities` | Single-snapshot liability read: `credited_total`, `vesting_reserved` and `total` (their saturating sum). No writes and no TTL bump. | — |
 | `get_available_funds` | none | — → `i128` | Token balance minus both liabilities, floored at zero. The cap on `execute_sweep`. | — |
 
+## Auth requirement table
+
+Every public function and the exact address that must sign the call. The table
+matches the `require_auth` calls in `contracts/vault/src/` and the `test::auth`
+suite; the full per-address matrix for all entry points is tracked in #49.
+
+| Function | Required signer | Why |
+|---|---|---|
+| `initialize` | `admin` | The `admin` argument authorizes its own appointment. One-shot. |
+| `deposit` | `from` | The depositing address authorizes the token pull; any address can fund the vault. |
+| `post_cycle_root` | `oracle` | Oracle is the CI relay; the admin cannot post roots. |
+| `challenge_and_replace_root` | `admin` | Deliberately not the oracle, so the relay cannot override its own dispute window. |
+| `credit_claim` | `contributor` | The `contributor` argument signs its own claim. |
+| `withdraw` | `contributor` | The `contributor` argument signs its own withdrawal. |
+| `configure_fixed_shares` | `admin` | Admin-only configuration. |
+| `distribute_fixed` | `oracle` | Oracle-gated automated trigger; the admin twin is `admin_distribute_fixed`. |
+| `admin_distribute_fixed` | `admin` | Admin-gated manual twin of `distribute_fixed`; same body, events and errors. |
+| `create_vesting` | `admin` | Admin-only schedule creation. |
+| `claim_vested` | `contributor` | The `contributor` argument signs its own vesting claim. |
+| `request_sweep` | `admin` | Admin-only; starts the 72-hour timelock. |
+| `execute_sweep` | `admin` | Admin-only; allowed after the timelock. |
+| `cancel_sweep` | `admin` | Admin-only. |
+| `get_balance` | none | Read-only view. |
+| `get_cycle_info` | none | Read-only view. |
+| `get_cycle_root` | none | Read-only view. |
+| `has_claimed` | none | Read-only view. |
+| `get_claim_context` | none | Read-only view. |
+| `get_vesting` | none | Read-only view. |
+| `get_fixed_shares` | none | Read-only view. |
+| `get_total_credited` | none | Read-only view. |
+| `get_vesting_reserved` | none | Read-only view. |
+| `get_liabilities` | none | Read-only view. |
+| `get_available_funds` | none | Read-only view. |
+
+**Read-only views never require auth.** None of the 11 view functions calls
+`require_auth`; any client can simulate or invoke them without a signature, and
+they never write storage or bump TTLs.
+
+**`distribute_fixed` is oracle-gated; `admin_distribute_fixed` is its admin
+twin.** `distribute_fixed` is the automated cycle trigger signed by the oracle.
+`admin_distribute_fixed` exists because an "admin OR oracle" check cannot be
+expressed in one function (SDK 22.x removed caller introspection and a failed
+`require_auth` aborts the invocation). Both delegate to one internal body, so
+they credit identical amounts and emit identical `fixed_distributed` events.
+See [ADR 0003](adr/0003-oracle-admin-distribution-split.md).
+
+**Signer values.** `admin` and `oracle` are the addresses stored by
+`initialize`. `contributor` is the `contributor` argument of that call.
+`from` is the depositing address argument of `deposit`, which is not a role:
+any address can deposit its own tokens. `none` means no signature is checked.
+A missing or wrong signature aborts the invocation; `Unauthorized` (3) is never
+returned.
+
 ## Event schema for indexers
 
 Event topic names are frozen ABI and must not change. Unless noted, the data
