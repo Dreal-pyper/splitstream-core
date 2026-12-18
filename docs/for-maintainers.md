@@ -13,6 +13,153 @@ The admin and oracle addresses are set once in `initialize` and cannot be
 changed: this contract has no rotation function for either key, and no function
 to change the settlement token. Treat both keys as permanent for a deployment.
 
+## Oracle key operations runbook
+
+The oracle is the operational trust anchor: it is the only key that can call
+`post_cycle_root` (post a cycle's payout-manifest root) and `distribute_fixed`
+(trigger a fixed-share distribution). Its trust boundaries are defined in
+[SECURITY.md](../SECURITY.md#threat-model); the calls, events and error codes
+it touches are in the [contract reference](contract-reference.md#public-functions).
+
+### Custody
+
+| Control | Rule |
+|---|---|
+| Key type | A dedicated Stellar keypair used only as this deployment's oracle. Never the admin key, never a contributor wallet, never a treasury deposit key. |
+| Storage | Production runs from the CI secret store used by the splitstream-actions root relay (a repository/organization Actions secret, injected only into the relay job). Manual Testnet runs use a separate, low-value Testnet identity. |
+| Who can use it | The relay workflow (via the CI secret) and the named oracle operators, and no one else. The admin key is held separately, by maintainers, so no single credential can both post and replace a root. |
+| Audit trail | Every oracle call is an on-chain transaction from the oracle address emitting `cycle_posted` or `fixed_distributed`. `initialized` records the oracle address once at deployment. CI run history, gitleaks secret scanning (`.github/workflows/security.yml`) and the [security scanning page](security-scanning.md) cover accidental exposure. |
+| Never | Commit the secret, paste it into an issue/PR/chat, bake it into a script, share it with the admin key holder, or reuse the `initialize` admin identity as the oracle identity. |
+
+Hardware key or CI secret: on Testnet or for a manual relay, keep the oracle
+key on a hardware wallet / the machine's keyring (`stellar keys`, referenced as
+`ORACLE_IDENTITY` in `scripts/testnet_snapshot.sh`); in production, prefer the
+CI secret so the key exists only for the duration of the relay job and never on
+a laptop.
+
+### Rotation
+
+**There is no rotation entry point at this revision.** `Oracle` is written once
+by `initialize` and no public function updates it (`contracts/vault/src/lib.rs`
+has no `set_oracle`/`rotate_oracle`, and `storage.rs` exposes no writer after
+initialization). When a rotation entry point is added, this runbook must name
+it here (function name, required auth and the event it emits) before it is
+used.
+
+Until then, rotating the oracle key means replacing the deployment. Each step
+names who signs it:
+
+1. **Generate the new oracle keypair** — oracle operator, off-chain. Record the
+   public address; the secret goes straight into the CI secret store.
+2. **Build and deploy a fresh vault** — signed by the admin identity:
+   `stellar contract build --package splitstream-vault`, then
+   `stellar contract deploy --wasm target/wasm32v1-none/release/splitstream_vault.wasm --source-account <admin> --network testnet`.
+3. **Initialize it** — signed by the admin (`admin.require_auth()`):
+   `initialize(admin, new_oracle, token)`. Emits `initialized(admin, oracle, token)`.
+   Use the same SEP-41 token as the old vault; the token is fixed per deployment.
+4. **Fund the new vault** — signed by the funding account (`from.require_auth()`):
+   `deposit(from, amount)`.
+5. **Repoint the CI relay secret** to the new oracle key — CI secret
+   administrator. The old secret is disabled in the same change.
+6. **Verify** — oracle signs the first `post_cycle_root` on the new vault and the
+   relay confirms the `cycle_posted` event. Check the new vault answers the
+   read-only views (`get_available_funds`, `get_fixed_shares`); there is no view
+   that returns the stored admin/oracle/token, so confirm the `initialized`
+   event emitted by `initialize` (it carries `admin`, `oracle` and `token`).
+7. **Retire the old vault** — delete the old oracle secret. The old vault still
+   has the old oracle address hard-wired (there is no on-chain revoke) but the
+   old oracle cannot sweep or withdraw. Settle outstanding claims, then the
+   admin can move free funds with `request_sweep` / `execute_sweep` after the
+   72-hour timelock; there is no `migrate` entry point in this revision.
+
+The calls for steps 2–4 and 6, with the signing identity on `--source-account`:
+
+```bash
+# Steps 2-3 — deploy and initialize a fresh vault (admin signs both)
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/splitstream_vault.wasm \
+  --source-account <admin> --network testnet
+stellar contract invoke --id <NEW_VAULT_ID> --source-account <admin> --network testnet -- \
+  initialize \
+    --admin <ADMIN_ADDRESS> \
+    --oracle <NEW_ORACLE_ADDRESS> \
+    --token <TOKEN_ID>
+
+# Step 4 — fund the new vault (the funding account signs)
+stellar contract invoke --id <NEW_VAULT_ID> --source-account <funder> --network testnet -- \
+  deposit --from <FUNDER_ADDRESS> --amount <AMOUNT>
+
+# Step 6 — first root from the new oracle (new oracle signs)
+stellar contract invoke --id <NEW_VAULT_ID> --source-account <new-oracle> --network testnet -- \
+  post_cycle_root --cycle_id <NEXT_CYCLE_ID> --root <ROOT_HEX> --total_amount <TOTAL>
+```
+
+Rehearse steps 1–6 on Testnet with `scripts/testnet_snapshot.sh` (required
+env: `ADMIN_IDENTITY`, `ORACLE_IDENTITY`, and either `VAULT_ID` or
+`DEPLOY_WASM=1`; see the
+[developer guide](developer-guide.md#repository-scripts)).
+
+### If the oracle key leaks
+
+What the attacker **can** do with the oracle key:
+
+- Call `post_cycle_root(cycle_id, root, total_amount)` for any `cycle_id` not
+  yet posted, with an arbitrary root and total. This moves no tokens by
+  itself: claims are rejected for 24 hours (`ClaimsNotYetOpen`, 13), the admin
+  can replace the root once inside that window (`challenge_and_replace_root`,
+  admin-only), the first claim locks the root, and cumulative claims are capped
+  at `total_amount` (`CycleTotalExceeded`, 19).
+- Call `distribute_fixed(amount)`, which credits the **already configured**
+  fixed-share recipients `amount * bps / 10_000` to their pull-payment
+  balances. The attacker cannot change the recipient list
+  (`configure_fixed_shares` is admin-only), so exposure is limited to the
+  configured shares and the vault's token balance — but recipients can
+  `withdraw` those credits.
+
+What the attacker **cannot** do:
+
+- Replace a cycle root (`challenge_and_replace_root` requires admin auth),
+  configure fixed shares, create vesting schedules, or change the admin,
+  oracle or token (no entry point exists).
+- Sweep the vault: `request_sweep`, `execute_sweep` and `cancel_sweep` are
+  admin-gated, and a sweep is capped at free funds anyway.
+- Withdraw a contributor's credited balance (`withdraw` requires that
+  contributor's auth).
+
+Response steps:
+
+1. **Contain.** Disable/delete the oracle CI secret so the relay stops, and
+   keep the CI run logs.
+2. **Watch for `cycle_posted` events** carrying a root or total that does not
+   match the published manifest. For each such cycle still inside its 24-hour
+   window, the admin calls `challenge_and_replace_root(cycle_id, correct_root, correct_total)`
+   once. Tell contributors not to claim against a suspect root; claims fail
+   with `InvalidProof` once the root is replaced.
+3. **Replace the key by redeploying** (see Rotation above), since there is no
+   on-chain rotation entry point. Stop funding the old vault and sweep its
+   remaining free funds as admin after the 72-hour timelock.
+4. **Report** through the private channel in [SECURITY.md](../SECURITY.md#reporting-a-vulnerability).
+   If the admin key may also have been exposed, treat it as an admin incident
+   (sweep requests are timelocked 72 hours, so contributors can withdraw first).
+
+### Monitoring
+
+Alert on these contract events (topic names and fields are frozen — see the
+[event schema](contract-reference.md#event-schema-for-indexers)):
+
+| Event | Alert when | Why |
+|---|---|---|
+| `initialized` | Any occurrence on an existing deployment | `initialize` is one-shot; a second successful call should be impossible. |
+| `cycle_posted` | `cycle_id` is out of sequence, or `root`/`total_amount` does not match the manifest published by splitstream-actions; any post outside the scheduled relay run | The relay should only post the expected next cycle from the expected oracle address. |
+| `cycle_root_replaced` | Any occurrence | Every replacement is a dispute; confirm the admin did it and that the window was open. |
+| `fixed_distributed` | Any distribution not matching the scheduled amount, or a spike in amount/frequency | `distribute_fixed` is oracle-only; unexpected calls mean a compromised or misconfigured relay. |
+| `sweep_requested`, `sweep_cancelled`, `sweep_executed` | Any occurrence (page on `sweep_executed`) | Admin-only actions; an unexpected sweep is the highest-severity alert. |
+| `vesting_created` | Any occurrence | Admin-only state change; audit unexpected schedules. |
+
+The oracle address itself is visible as the source account of every
+`cycle_posted` / `fixed_distributed` transaction; alert on any transaction
+from that address that the relay did not produce.
+
 ## Configuring fixed-share waterfalls
 
 ```rust
@@ -33,6 +180,10 @@ Rules and gotchas:
 
 - The basis points must sum to **exactly** 10 000, or the call fails with
   `InvalidShareTotal` (9). 9 999 is as invalid as 5 001.
+- The list may hold at most `MAX_FIXED_SHARES = 32` recipients. More than 32
+  fails with `TooManyFixedShares` (21) even if the bps sum to 10 000: the
+  distribution loops over the list in one transaction, and the cap keeps it
+  inside the transaction budget (~2.6M CPU instructions at 32 recipients).
 - An empty list sums to 0 and is therefore also rejected. You cannot clear the
   split list once configured — you can only replace it with another list that
   sums to 10 000.
@@ -137,26 +288,33 @@ correction.
 
 ## The sweep mechanism
 
-The emergency exit for pooled funds, protected by a 72-hour timelock so a
-compromised admin key cannot drain the vault in one transaction.
+The emergency exit for pooled funds, protected by a 72-hour timelock by default
+(admin-configurable down to a 24-hour floor) so a compromised admin key cannot
+drain the vault in one transaction.
 
 ```rust
-request_sweep(to: Address, amount: i128)   // admin auth — starts the 72h clock
-execute_sweep()                            // admin auth — after 72h
+request_sweep(to: Address, amount: i128)   // admin auth — starts the timelock clock
+execute_sweep()                            // admin auth — after the request's timelock
 cancel_sweep()                             // admin auth — any time
+set_sweep_timelock(secs: u64)              // admin auth — 24h floor, default 72h
+get_sweep_timelock()                       // read-only — configured value
 ```
 
 | Step | Behavior |
 |---|---|
-| `request_sweep` | Registers `{ to, amount, requested_at }`. Rejects `amount <= 0` with `InvalidAmount`. Emits `sweep_requested`. |
+| `request_sweep` | Registers `{ to, amount, requested_at, timelock_secs }` where `timelock_secs` is the configured value captured at request time. Rejects `amount <= 0` with `InvalidAmount`. Emits `sweep_requested`. |
 | `request_sweep` again | Overwrites the pending request and **restarts the timelock** from the new `requested_at`. |
-| `execute_sweep` | Requires `elapsed >= SWEEP_TIMELOCK_SECS = 259_200` (72h) and `amount <=` the vault's free funds. Transfers the amount, clears the request, emits `sweep_executed`. |
-| `execute_sweep` before 72h | `SweepNotReady` (10). |
+| `set_sweep_timelock` | Sets the timelock used by future requests. Rejects `secs < MIN_SWEEP_TIMELOCK_SECS = 86_400` (24h) with `SweepTimelockTooShort` (20), emits `sweep_timelock_changed(old, new)`. A pending request keeps its captured timelock, so lowering the setting never shortens its remaining wait. |
+| `execute_sweep` | Requires `elapsed >= request.timelock_secs` (default `SWEEP_TIMELOCK_SECS = 259_200` = 72h) and `amount <=` the vault's free funds. Transfers the amount, clears the request, emits `sweep_executed`. |
+| `execute_sweep` before the timelock | `SweepNotReady` (10). |
 | `execute_sweep` above free funds | `InsufficientFreeFunds` (18). Free funds are the token balance minus `get_total_credited()` and `get_vesting_reserved()` — see `get_available_funds()`. |
 | `execute_sweep` with no request | `NoSweepPending` (11). |
-| `cancel_sweep` | Clears any pending request, idempotent, emits `sweep_cancelled` only if a request existed. |
+| `cancel_sweep` | Clears any pending request, idempotent, emits `sweep_cancelled(to, amount)` (the discarded recipient and amount) only if a request existed, after the request is cleared. |
 
 The timelock is measured in ledger timestamp seconds, not sequence numbers.
+The admin can configure it with `set_sweep_timelock` (minimum 24 hours,
+default 72 hours); lowering it never shortens a request that is already
+pending.
 
 Two things to know before sweeping:
 
